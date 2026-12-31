@@ -9,7 +9,7 @@ import socket
 import time
 
 PORT = 29441
-EMPTY = [0, 0, 0, 0, 0, 0, 0, 0]
+EMPTY = [0, 0, 0, 0, 0, 0, 0, 0, 0]
 LIMIT = 2**24
 
 
@@ -18,10 +18,15 @@ def integer(n, limit=2**53):
 
 
 def valid(row):
-    return (type(row) is list and len(row) == 8 and integer(row[0], 5)
+    return (type(row) is list and len(row) in (8, 9) and integer(row[0], 5)
             and all(type(v) in (int, float) and -20000 <= v <= 20000 for v in row[1:6])
             and all(abs(v) <= 1.01 for v in row[4:6])
-            and integer(row[6], LIMIT) and integer(row[7], LIMIT))
+            and integer(row[6], LIMIT) and integer(row[7], LIMIT)
+            and (len(row) == 8 or integer(row[8], 256)))
+
+
+def normalize(row):
+    return row if len(row) == 9 else [*row, 0]
 
 
 def encode(key, data):
@@ -78,14 +83,14 @@ class Room:
                 return
         elif len(self.peers) >= self.count - 1 or any(p.addr == addr for p in self.peers.values()):
             return
-        self.peers[client] = Peer(addr, seq, now, epoch, row)
+        self.peers[client] = Peer(addr, seq, now, epoch, normalize(row))
 
     def step(self, local, epoch, now):
         self.seq += 1
         for client, p in list(self.peers.items()):
             if now - p.seen > 5:
                 del self.peers[client]
-        rows = [local] + [p.row if now - p.seen < 2 else EMPTY for p in self.peers.values()]
+        rows = [normalize(local)] + [p.row if now - p.seen < 2 else EMPTY for p in self.peers.values()]
         ready = (len(rows) == self.count and epoch == self.epoch
                  and all(p.epoch == self.epoch for p in self.peers.values())
                  and all(r[0] == 2 for r in rows))
@@ -153,7 +158,7 @@ class Link:
                         and integer(data[1], LIMIT) and type(data[2]) is list
                         and 1 <= slot < len(data[2]) <= 4 and all(map(valid, data[2]))):
                     self.last, self.seen = seq, now
-                    self.snapshot = [remote_epoch, *data]
+                    self.snapshot = [remote_epoch, data[0], data[1], [normalize(r) for r in data[2]]]
                     self.slot = slot
         if self.room:
             snapshot = self.room.step(local, epoch, now)
