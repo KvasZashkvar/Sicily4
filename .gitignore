@@ -1,0 +1,20 @@
+# Local builds, Python caches and unrelated workspace projects
+/Sicily4.exe
+/Sicily4.zip
+/Update/
+/SmetaList/
+__pycache__/
+*.py[cod]
+*.spec
+/.venv/
+/build/
+/dist/
+*.log
+.env*
+steam_appid.txt
+game.txt
+in.txt
+out.txt
+in.tmp
+error.txt
+before-Sicily4.zip
