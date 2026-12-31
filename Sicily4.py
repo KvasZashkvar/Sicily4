@@ -1,4 +1,4 @@
-"""Windows launcher and local bridge for the first Chapter 1 firefight."""
+"""Cross-platform (Windows & Linux/Proton) launcher and local bridge for the first Chapter 1 firefight."""
 import hashlib
 import ipaddress
 import os
@@ -6,26 +6,48 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import struct
 import subprocess
 import sys
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-import winreg
 import zipfile
+
+IS_WINDOWS = sys.platform == "win32"
+if IS_WINDOWS:
+    import winreg
 
 from session import EMPTY, Link, PORT, integer, valid
 from steam_link import Steam, SteamSocket
 
 PAYLOAD = Path(__file__).resolve().parent / "payload"
-STEAM_DLL = (PAYLOAD.parent / "steam" if getattr(sys, "frozen", False) else PAYLOAD) / "steam_api64.dll"
-PROFILE = Path(os.environ["LOCALAPPDATA"]) / "Sicily4"
+STEAM_LIB = "steam_api64.dll" if IS_WINDOWS else "libsteam_api.so"
+STEAM_DLL = (PAYLOAD.parent / "steam" if getattr(sys, "frozen", False) else PAYLOAD) / STEAM_LIB
+PROFILE = (
+    Path(os.environ["LOCALAPPDATA"]) / "Sicily4"
+    if IS_WINDOWS
+    else Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "Sicily4"
+)
 EXE = "Mafia II Definitive Edition.exe"
 BUILD = "52598e65fc2967a88369265b93f75533fc06115f5474616c3a0203308cebe2d3"
 GOG = "a994904952a1c48bde08e379473b156efb13b9fcb2b55f7dc72df3c195b984e8"
-BUILDS = {BUILD: ("Steam 5172789", "dxgi.dll"), GOG: ("GOG 55637712638006256", "dxgi-gog.dll")}
+# Both Steam 5172789 and GOG 55637712638006256 share identical EntityManager / CreateWrapper RVAs.
+BUILDS = {BUILD: ("Steam 5172789", "dxgi.dll"), GOG: ("GOG 55637712638006256", "dxgi.dll")}
+LEGACY_DLLS = ("dxgi-gog.dll",)
+# SHA-256 hashes of previous ScriptHook dxgi.dll builds so upgrades replace them cleanly.
+LEGACY_DLL_HASHES = {
+    "b2835a752fd3e7a173d8be5fd1c34ca03326eb7eb487fd7fe8aa8462d52c25b4",
+    "31e8c6bef0ac5d9a2446459b45096e742da99569a9d297095f116e8f69745559",
+}
 STATUS = ["Загрузка / нет связи с игрой", "Вне первого боя", "На площади",
           "Ждём противников", "Ошибка Lua: Sicily4/error.txt"]
+BRIDGE_LAUNCHER_PORT = 29442
+BRIDGE_GAME_PORT = 29443
+BRIDGE_PROTO_VERSION = 1
+GAME_PKT = struct.Struct("<4sHHIIIfffffIIHH")
+LAUNCHER_HDR = struct.Struct("<4sHHIIBBHI")
+PEER_ENTRY = struct.Struct("<IfffffI")
 
 
 def digest(path):
@@ -41,6 +63,8 @@ def mod_file(name):
 
 
 def user_value(key, name):
+    if not IS_WINDOWS:
+        return ""
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
             return os.path.expandvars(winreg.QueryValueEx(k, name)[0])
@@ -48,31 +72,48 @@ def user_value(key, name):
         return ""
 
 
+def steam_roots():
+    roots = []
+    if IS_WINDOWS:
+        steam = user_value(r"Software\Valve\Steam", "SteamPath")
+        if steam:
+            roots.append(Path(steam))
+    else:
+        for candidate in (
+            Path.home() / ".local/share/Steam",
+            Path.home() / ".steam/steam",
+            Path.home() / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+        ):
+            if candidate.is_dir():
+                roots.append(candidate)
+    libraries = []
+    for root in dict.fromkeys(roots):
+        libraries.append(root)
+        try:
+            vdf = (root / "steamapps/libraryfolders.vdf").read_text("utf-8")
+            libraries.extend(Path(s.replace("\\\\", "\\")) for s in re.findall(r'"path"\s+"([^"]+)"', vdf))
+        except (OSError, UnicodeError):
+            pass
+    return list(dict.fromkeys(libraries))
+
+
 def game_candidates():
     try:
-        yield Path((PROFILE / "game.txt").read_text("utf-8"))
+        yield Path((PROFILE / "game.txt").read_text("utf-8").strip())
     except (OSError, UnicodeError):
         pass
     local = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
     yield local / EXE
     yield local / "pc" / EXE
-    for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\GOG.com\Games\1449710114",
-                                0, winreg.KEY_READ | view) as key:
-                yield Path(winreg.QueryValueEx(key, "path")[0]) / "pc" / EXE
-        except OSError:
-            pass
-    steam = user_value(r"Software\Valve\Steam", "SteamPath")
-    libraries = []
-    if steam:
-        libraries.append(Path(steam))
-        try:
-            vdf = (Path(steam) / "steamapps/libraryfolders.vdf").read_text("utf-8")
-            libraries.extend(Path(s.replace("\\\\", "\\")) for s in re.findall(r'"path"\s+"([^"]+)"', vdf))
-        except (OSError, UnicodeError):
-            pass
-    for root in dict.fromkeys(libraries):
+    if IS_WINDOWS:
+        for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\GOG.com\Games\1449710114",
+                                    0, winreg.KEY_READ | view) as key:
+                    yield Path(winreg.QueryValueEx(key, "path")[0]) / "pc" / EXE
+            except OSError:
+                pass
+    for root in steam_roots():
         apps = root / "steamapps"
         try:
             data = (apps / "appmanifest_1030830.acf").read_text("utf-8")
@@ -82,11 +123,15 @@ def game_candidates():
         except (OSError, UnicodeError):
             pass
         yield from (apps / "common").glob("Mafia*II*/pc/" + EXE)
-    for drive in os.listdrives():
-        if drive[:1].upper() in ("A", "B"):
-            continue
-        for base in ("Games", "GOG Games", "Игры", "Program Files (x86)", "Program Files", ""):
-            yield from (Path(drive) / base).glob("Mafia*/pc/" + EXE)
+    if IS_WINDOWS:
+        for drive in os.listdrives():
+            if drive[:1].upper() in ("A", "B"):
+                continue
+            for base in ("Games", "GOG Games", "Игры", "Program Files (x86)", "Program Files", ""):
+                yield from (Path(drive) / base).glob("Mafia*/pc/" + EXE)
+    else:
+        for base in ("Games", "GOG Games", "Игры", ""):
+            yield from (Path.home() / base).glob("Mafia*/pc/" + EXE)
 
 
 def game_path(value):
@@ -112,11 +157,56 @@ def find_game():
     return fallback
 
 
-def backup_profile():
-    docs = user_value(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", "Personal")
-    folder = Path(docs or Path.home() / "Documents") / "My Games/Mafia II Definitive Edition"
+def proton_prefix(exe):
+    if IS_WINDOWS or not exe:
+        return None
+    if len(exe.parents) > 3 and (exe.parents[3] / "appmanifest_1030830.acf").is_file():
+        return exe.parents[3] / "compatdata/1030830"
+    return exe.parent.parent / "proton-pfx"
+
+
+def find_proton():
+    roots = steam_roots()
+    candidates = []
+    for root in roots:
+        exp = root / "steamapps/common/Proton - Experimental/proton"
+        if exp.is_file():
+            return root, exp
+        for folder in (root / "steamapps/common", root / "compatibilitytools.d"):
+            if folder.is_dir():
+                for p in sorted(folder.glob("*Proton*/proton"), reverse=True):
+                    if p.is_file():
+                        candidates.append((root, p))
+    return candidates[0] if candidates else (None, None)
+
+
+def game_running():
+    if IS_WINDOWS:
+        return False
+    target = EXE.encode("utf-8")
+    me = str(os.getpid())
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or entry.name == me:
+            continue
+        try:
+            if target in (entry / "cmdline").read_bytes():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def backup_profile(exe=None):
     target = PROFILE / "before-Sicily4.zip"
-    if target.exists() or not folder.is_dir():
+    if target.exists():
+        return
+    if IS_WINDOWS:
+        docs = user_value(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", "Personal")
+        folder = Path(docs or Path.home() / "Documents") / "My Games/Mafia II Definitive Edition"
+    else:
+        pfx = proton_prefix(exe)
+        folder = (pfx / "pfx/drive_c/users/steamuser/Documents/My Games/Mafia II Definitive Edition") if pfx else Path()
+    if not folder.is_dir():
         return
     files = [p for p in folder.rglob("*") if p.is_file() and not p.is_symlink()]
     if files:
@@ -129,11 +219,28 @@ def backup_profile():
 def launch(exe, expected):
     if expected not in BUILDS or digest(exe) != expected:
         raise ValueError("Файл игры изменился. Закрой лаунчер и проверь версию.")
+    if IS_WINDOWS:
+        if expected == BUILD and len(exe.parents) > 3 and (exe.parents[3] / "appmanifest_1030830.acf").is_file():
+            os.startfile("steam://rungameid/1030830")
+        else:
+            env = {k: v for k, v in os.environ.items() if k.lower() not in ("steamappid", "steamgameid", "steamoverlaygameid")}
+            subprocess.Popen([str(exe)], cwd=exe.parent, env=env)
+        return
+    if game_running():
+        return
+    pfx = proton_prefix(exe)
     if expected == BUILD and len(exe.parents) > 3 and (exe.parents[3] / "appmanifest_1030830.acf").is_file():
-        os.startfile("steam://rungameid/1030830")
-    else:
-        env = {k:v for k,v in os.environ.items() if k.lower() not in ("steamappid","steamgameid","steamoverlaygameid")}
-        subprocess.Popen([str(exe)], cwd=exe.parent, env=env)
+        subprocess.Popen(["xdg-open", "steam://rungameid/1030830"])
+        return
+    steam_root, proton = find_proton()
+    if not proton:
+        raise OSError("Proton не найден в Steam. Запусти игру вручную через Proton с WINEDLLOVERRIDES=\"dxgi=n,b\".")
+    pfx.mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if k.lower() not in ("steamappid", "steamgameid", "steamoverlaygameid")}
+    env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(steam_root)
+    env["STEAM_COMPAT_DATA_PATH"] = str(pfx)
+    env["WINEDLLOVERRIDES"] = "dxgi=n,b"
+    subprocess.Popen([str(proton), "run", str(exe)], cwd=exe.parent, env=env)
 
 
 NETWORKS = [ipaddress.ip_network(s) for s in (
@@ -141,10 +248,18 @@ NETWORKS = [ipaddress.ip_network(s) for s in (
 
 
 def addresses():
-    try:
-        ips = [ipaddress.IPv4Address(s) for s in socket.gethostbyname_ex(socket.gethostname())[2]]
-    except OSError:
-        return []
+    ips = []
+    if not IS_WINDOWS:
+        try:
+            out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True)
+            ips = [ipaddress.IPv4Address(m) for m in re.findall(r"inet ([0-9.]+)/", out)]
+        except (OSError, ValueError):
+            ips = []
+    if not ips:
+        try:
+            ips = [ipaddress.IPv4Address(s) for s in socket.gethostbyname_ex(socket.gethostname())[2]]
+        except OSError:
+            return []
     return list(dict.fromkeys(str(ip) for net in NETWORKS for ip in ips if ip in net))
 
 
@@ -195,37 +310,49 @@ def install(exe, remove=False, expected=None):
     if not remove and (build not in BUILDS or (expected and build != expected)):
         raise ValueError("Нужна сборка Steam 5172789 или GOG 55637712638006256. Файлы игры не изменены.")
     dll = pc / "dxgi.dll"
+    known_dll_hashes = set(LEGACY_DLL_HASHES)
+    for fname in (*{file for _, file in BUILDS.values()}, *LEGACY_DLLS):
+        try:
+            raw = mod_file(fname)
+        except (OSError, KeyError):
+            continue
+        known_dll_hashes.add(hashlib.sha256(raw).hexdigest())
     if remove:
-        # A game update can change the EXE without changing our installed DLL.
-        build = next((k for k, (_, file) in BUILDS.items()
-                      if dll.is_file() and digest(dll) == hashlib.sha256(mod_file(file)).hexdigest()), BUILD)
-    files = [(mod_file("tick.lua"), mod / "tick.lua"), (mod_file(BUILDS[build][1]), dll)]
-    if mod.is_symlink() or mod.is_junction() or (mod.exists() and not (mod / "tick.lua").is_file()):
+        build = BUILD
+    target_dll = mod_file(BUILDS[build][1])
+    tick_src = mod_file("tick.lua")
+    tick_dst = mod / "tick.lua"
+    if mod.is_symlink() or mod.is_junction() or (mod.exists() and not tick_dst.is_file()):
         raise ValueError("Папка pc\\Sicily4 занята. Ничего не изменено.")
-    if remove and not (mod / "tick.lua").is_file():
+    if remove and not tick_dst.is_file():
         raise ValueError("Мод не установлен.")
-    for src, dst in files:
-        if dst.is_symlink() or (dst.exists() and digest(dst) != hashlib.sha256(src).hexdigest()):
-            raise ValueError(f"Файл уже занят другим модом или изменён: {dst.name}")
+    if tick_dst.is_symlink() or (tick_dst.exists() and not tick_dst.read_bytes().startswith(b"-- Sicily4")):
+        raise ValueError(f"Файл уже занят другим модом или изменён: {tick_dst.name}")
+    def owned_dll(path):
+        return digest(path) in known_dll_hashes or b"Sicily4 native dxgi.dll" in path.read_bytes()
+    if dll.is_symlink() or (dll.exists() and not owned_dll(dll)):
+        raise ValueError(f"Файл уже занят другим модом или изменён: {dll.name}")
     if remove:
-        for _, dst in reversed(files):
-            dst.unlink(missing_ok=True)
-        for name in ("in.txt", "in.tmp", "out.txt", "error.txt"):
+        dll.unlink(missing_ok=True)
+        tick_dst.unlink(missing_ok=True)
+        for name in ("in.txt", "in.tmp", "out.txt", "error.txt", "debug.txt", "engine.log"):
             (mod / name).unlink(missing_ok=True)
         if not any(mod.iterdir()):
             mod.rmdir()
         return
     PROFILE.mkdir(parents=True, exist_ok=True)
-    backup_profile()
+    backup_profile(exe)
     (PROFILE / "game.txt").write_text(str(exe), "utf-8")
     mod.mkdir(exist_ok=True)
     created = []
     try:
-        for src, dst in files:
+        for src, dst in ((tick_src, tick_dst), (target_dll, dll)):
             if not dst.exists():
                 with dst.open("xb") as f:
                     created.append(dst)
                     f.write(src)
+            elif digest(dst) != hashlib.sha256(src).hexdigest():
+                dst.write_bytes(src)
     except OSError:
         for dst in reversed(created):
             dst.unlink(missing_ok=True)
@@ -236,48 +363,69 @@ def install(exe, remove=False, expected=None):
 
 
 class Bridge:
+    """Localhost UDP binary bridge (127.0.0.1:29442 <-> 29443) to native dxgi.dll."""
+
     def __init__(self, folder):
         self.folder = folder
-        self.output = folder / "out.txt"
-        self.stamp = self.output.stat().st_mtime_ns if self.output.exists() else None
-        self.last = -100
+        self.last = -100.0
         self.data = (EMPTY, 0, 0)
+        self.peer_addr = ("127.0.0.1", BRIDGE_GAME_PORT)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.setblocking(False)
+        try:
+            self.sock.bind(("127.0.0.1", BRIDGE_LAUNCHER_PORT))
+        except OSError:
+            self.sock.close()
+            raise
 
     def read(self):
-        try:
-            stamp = self.output.stat().st_mtime_ns
-            if stamp != self.stamp:
-                raw = self.output.read_text("ascii")
-                tokens = raw.replace(",", ".").split()
-                if raw.endswith("\n") and len(tokens) == 10:
-                    epoch, status = map(int, tokens[:2])
-                    row = [status, *map(float, tokens[2:7]), *map(int, tokens[7:9])]
-                    count = int(tokens[9])
-                    if valid(row) and integer(epoch, 2**31) and integer(count, 4):
-                        self.last, self.stamp = time.monotonic(), stamp
-                        self.data = (row, epoch, count)
-        except (OSError, ValueError):
-            pass
+        for _ in range(64):
+            try:
+                pkt, addr = self.sock.recvfrom(512)
+            except (BlockingIOError, ConnectionResetError):
+                break
+            except OSError:
+                break
+            if len(pkt) != GAME_PKT.size:
+                continue
+            (magic, version, _flags, _seq, epoch, status,
+             x, y, z, dx, dy, seen, down, models, state) = GAME_PKT.unpack(pkt)
+            if magic != b"S4G1" or version != BRIDGE_PROTO_VERSION:
+                continue
+            row = [status, x, y, z, dx, dy, seen, down, state & 0xFF]
+            if valid(row) and integer(epoch, 2**31) and integer(models, 4):
+                self.last = time.monotonic()
+                self.peer_addr = addr
+                self.data = (row, epoch, models)
         return self.data if time.monotonic() - self.last < 1.6 else (EMPTY, 0, 0)
 
     def write(self, slot, snapshot, models):
         epoch, active, dead, rows = snapshot
-        peers = [r for i,r in enumerate(rows) if slot != i and active]
-        values = [time.monotonic_ns() // 1000000, epoch, active, dead, int(models), len(peers)]
-        for i, row in enumerate(rows):
-            if i != slot and active:
-                values.extend([i+1] + [f"{v:.4f}" for v in row[1:6]])
-        tmp = self.folder / "in.tmp"
+        peers = [(i, r) for i, r in enumerate(rows) if slot != i and r[0] in (1, 2, 3)][:3]
+        pulse = (time.monotonic_ns() // 1_000_000) & 0xFFFFFFFF
+        buf = bytearray(LAUNCHER_HDR.pack(
+            b"S4L1", BRIDGE_PROTO_VERSION, len(peers),
+            pulse, epoch & 0xFFFFFFFF,
+            1 if active else 0, 1 if models else 0, 0,
+            dead & 0xFFFFFFFF,
+        ))
+        for i, row in peers:
+            state = row[8] if len(row) > 8 else 0
+            buf.extend(PEER_ENTRY.pack(
+                i + 1,
+                float(row[1]), float(row[2]), float(row[3]),
+                float(row[4]), float(row[5]),
+                int(state) & 0xFFFFFFFF,
+            ))
         try:
-            tmp.write_text(" ".join(map(str,values)) + "\n", "ascii")
-            tmp.replace(self.folder / "in.txt")
-        except PermissionError:
-            # The game may briefly hold the previous frame open on Windows.
+            self.sock.sendto(buf, self.peer_addr)
+        except OSError:
             pass
 
     def close(self):
         try:
-            (self.folder / "in.txt").unlink(missing_ok=True)
+            self.sock.close()
         except OSError:
             pass
 
@@ -295,7 +443,7 @@ class App:
         self.friend_window = None
         self.is_steam = False
         self.path = tk.StringVar(value=find_game())
-        self.models = tk.BooleanVar(value=False)
+        self.models = tk.BooleanVar(value=True)
         self.size = tk.IntVar(value=2)
         self.code = tk.StringVar()
         ips = addresses()
@@ -370,7 +518,7 @@ class App:
         self.network.pack(side="left")
         ttk.Combobox(row,textvariable=self.size,values=(2,3,4),width=4,state="readonly").pack(side="left",padx=12)
         ttk.Button(row,text="Удалить мод",command=self.remove).pack(side="right")
-        self.model_box = ttk.Checkbutton(self.settings,text="Модели друзей через NPC (только Steam, риск сбоя миссии)",
+        self.model_box = ttk.Checkbutton(self.settings,text="Показывать друзей через NPC (Steam и GOG, эксперимент)",
                                          variable=self.models)
         self.model_box.pack(anchor="w",pady=6)
         self.game_label()
@@ -467,12 +615,10 @@ class App:
         except OSError:
             build = None
         if hasattr(self,"model_box"):
-            self.model_box.configure(state="normal" if build == BUILD else "disabled")
+            self.model_box.configure(state="normal" if build in BUILDS else "disabled")
         if build in BUILDS:
             self.pick_game.pack_forget()
             text = "Игра найдена   ·   " + BUILDS[build][0]
-            if build == GOG:
-                text += "   ·   без моделей друзей"
         else:
             if not self.pick_game.winfo_manager():
                 self.pick_game.pack(fill="x",after=self.game,pady=4)
@@ -490,8 +636,8 @@ class App:
             self.more.configure(text="Скрыть настройки")
 
     def browse(self):
-        path = filedialog.askopenfilename(parent=self.win,title="Папка игры → pc → " + EXE,
-                                          filetypes=[("Файл игры",(EXE,)),("Программы","*.exe")])
+        types = [("Файл игры", (EXE,)), ("Программы", "*.exe")] if IS_WINDOWS else [("Mafia II", "*.exe"), ("Все файлы", "*")]
+        path = filedialog.askopenfilename(parent=self.win,title="Папка игры → pc → " + EXE,filetypes=types)
         if path:
             self.path.set(str(game_path(path)))
             self.game_label()
@@ -507,10 +653,10 @@ class App:
         self.copy_button.configure(text="Скопировано")
 
     def invite_key(self, event):
-        # Windows virtual keys do not depend on the active keyboard layout.
-        if event.keycode == 86 or event.keysym.lower() in ("v", "cyrillic_em"):
+        # Support Windows virtual keys and Linux X11/Wayland keysyms across keyboard layouts.
+        if (IS_WINDOWS and event.keycode == 86) or event.keysym.lower() in ("v", "cyrillic_em"):
             return self.paste()
-        if event.keycode == 65:
+        if (IS_WINDOWS and event.keycode == 65) or event.keysym.lower() in ("a", "cyrillic_ef"):
             self.entry.selection_range(0,"end")
             return "break"
 
@@ -569,7 +715,7 @@ class App:
     def close(self):
         self.stop()
         if self.steam:
-            self.steam.close()
+            self.steam.close(exiting=True)
         self.win.destroy()
 
     def start(self, host):
@@ -633,7 +779,7 @@ class App:
         row, ack, models = self.bridge.read()
         slot, snapshot = self.link.step(row, ack)
         epoch, active, dead, rows = snapshot
-        self.bridge.write(slot, snapshot, self.build == BUILD and self.models.get())
+        self.bridge.write(slot, snapshot, self.build in BUILDS and self.models.get())
         now = time.monotonic()
         if len(rows) == self.count:
             if self.full_since is None:
@@ -652,7 +798,7 @@ class App:
         self.heading.configure(text=f"{mode}   ·   {'Общий бой' if active else 'В комнате'}   ·   {len(rows)} из {self.count}")
         lines = [f"Игрок {i+1}{'  (ты)' if i == slot else ''}    ·    " +
                  (STATUS[r[0]] if self.started or r[0] else "В комнате") for i,r in enumerate(rows)]
-        if active:
+        if active or models:
             lines.append(f"Событий боя: {dead.bit_count()}    ·    Моделей друзей: {models}")
         self.status.configure(text="\n".join(lines) or "Подключение к комнате…")
         if self.is_steam and not epoch:
@@ -666,7 +812,7 @@ class App:
         elif self.launch_error:
             hint = self.launch_error
         elif self.started and now-self.since>35 and self.bridge.last < 0:
-            hint = "Нет сигнала от мода. Если игра не открылась, запусти её обычным способом. Проверь pc\\ScriptHook.log."
+            hint = "Нет сигнала от мода. Если игра не открылась, запусти её обычным способом. Проверь pc\\Sicily4\\engine.log."
         elif active:
             hint = "Команда на площади. Связь включена, оставь это окно открытым."
         else:
@@ -684,7 +830,7 @@ class App:
             except OSError as e:
                 self.stop()
                 messagebox.showerror("Связь прервана",str(e))
-        self.win.after(85,self.update)
+        self.win.after(20,self.update)
 
 
 if __name__ == "__main__":

@@ -1,12 +1,14 @@
 # Sicily 4 — Mafia II: Definitive Edition
 
-**[Скачать Sicily4.exe из релизов](https://github.com/KvasZashkvar/Sicily4/releases)** · Windows x64 · 2–4 игрока · Steam P2P или LAN
+**[Скачать Sicily4.exe из релизов](https://github.com/KvasZashkvar/Sicily4/releases)** · Windows x64 и Linux x64 (Proton) · 2–4 игрока · Steam P2P или LAN
 
 Экспериментальный мод для первого боя на площади в главе 1. Полное совместное прохождение пока недоступно. Каждый запускает свою копию кампании. Участники обмениваются координатами и направлениями взгляда. Для солдат `itSoldier1`–`itSoldier24` мод пытается передать гибель врага на остальные компьютеры. Учитываются только противники, которых все экземпляры игры опознали живыми. На настоящей игре эффект пока не проверен.
 
 ## Запуск
 
-Для каждого игрока: Windows x64, Mafia II: Definitive Edition (Steam 5172789 или GOG 55637712638006256) и один обновлённый файл `Sicily4.exe`. Выберите одинаковую сборку на всех ПК. Перед первым запуском закройте игру и отключите другие моды.
+Для каждого игрока: Windows x64 или Linux x64 (с Proton), Mafia II: Definitive Edition (Steam 5172789 или GOG 55637712638006256) и лаунчер Sicily4 (`Sicily4.exe` на Windows или `python3 Sicily4.py` на Linux). Выберите одинаковую сборку на всех ПК. Перед первым запуском закройте игру и отключите другие моды.
+
+На Linux лаунчер работает нативно (Python 3 + Tkinter, поддерживаются и Steam P2P через `payload/libsteam_api.so`, и LAN), автоматически адаптирует форвардеры `dxgi.dll` под Wine/Proton и запускает игру через Proton с `WINEDLLOVERRIDES="dxgi=n,b"`. Для Steam-версии игры в Linux добавьте `WINEDLLOVERRIDES="dxgi=n,b" %command%` в параметры запуска игры в Steam.
 
 Для GOG лаунчер выбирает отдельную экспериментальную DLL и запускает игру напрямую из `pc`. В этой версии нет подмены NPC моделями друзей: остаются координаты, попытка поставить метки на карте и передать события первого боя. Проверено совпадение сигнатур ScriptHook, игровой процесс не проверен.
 
@@ -41,7 +43,7 @@ Steam Networking Messages работает в процессе лаунчера.
 
 ## Исходники
 
-`steam_link.py` использует плоский C API Steamworks. Подписанная Valve библиотека `payload/steam_api64.dll` взята из `Windows-x64` в [Steamworks.NET Standalone 2025.165.0](https://github.com/rlabrecque/Steamworks.NET/releases/tag/2025.165.0). Контрольная сумма SHA-256 указана в `steam_link.py`. Условия Steamworks.NET находятся в `payload/Steamworks.NET-LICENSE.txt`, библиотека Valve относится к Steamworks SDK.
+`steam_link.py` использует плоский C API Steamworks. Подписанные Valve библиотеки `payload/steam_api64.dll` (`Windows-x64`) и `payload/libsteam_api.so` (`OSX-Linux-x64`) взяты из [Steamworks.NET Standalone 2025.165.0](https://github.com/rlabrecque/Steamworks.NET/releases/tag/2025.165.0). Контрольные суммы SHA-256 указаны в `steam_link.py`. Условия Steamworks.NET находятся в `payload/Steamworks.NET-LICENSE.txt`, библиотеки Valve относятся к Steamworks SDK.
 
 Используется [модифицированный ScriptHook](https://github.com/iwakur4a/coop-anything/tree/8f30fe9eb259b486cf7ba80ec78d05fea9387273/tools/mafia2de/mafia2de_script_hook/SOURCE_CODE) на основе работы MartinJK и других авторов. Изменения для Sicily 4: скрипт из отдельной папки, период 100 мс, отключены загрузка сторонних плагинов, горячие клавиши, вызовы Lua из фонового потока и регистрация ненужных экспериментальных функций. Исходники этой сборки и условия распространения находятся в `payload/ScriptHook-source.zip` и `payload/ScriptHook-LICENSE.txt`. Игра и её ресурсы в комплект не входят.
 

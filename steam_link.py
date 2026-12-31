@@ -1,18 +1,22 @@
-"""Steamworks 1.65 flat C API, Windows x64. Only the launcher uses test AppID 480."""
+"""Steamworks 1.65 flat C API, Windows & Linux x64. Only the launcher uses test AppID 480."""
 import ctypes as c
 import hashlib
 import os
 from pathlib import Path
+import sys
 import tempfile
 
 
 DLL_HASH = "e6d9bafb9a41e42fba7b21553db49f8719027af3f0deb23ff86cfc44d60e776d"
+SO_HASH = "eb2dd015b84177cf4f4326fe578aab375fd8931bbbd719c7492420d9777007fe"
 CHANNEL = 29441
 FRIEND = 3
 IMMEDIATE = 4
 JOIN_REQUESTED = 337
 SESSION_REQUEST = 1251
+SESSION_FAILED = 1252
 AUTO_RESTART = 32
+NO_NAGLE = 1
 P, I, U64, B, S = c.c_void_p, c.c_int32, c.c_uint64, c.c_bool, c.c_char_p
 Identity = c.c_ubyte * 136
 
@@ -28,7 +32,8 @@ class Message(c.Structure):
 
 class Steam:
     def __init__(self, path):
-        if c.sizeof(P) != 8 or hashlib.sha256(path.read_bytes()).hexdigest() != DLL_HASH:
+        expected = DLL_HASH if sys.platform == "win32" else SO_HASH
+        if c.sizeof(P) != 8 or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             raise OSError("Не удалось проверить 64-битную библиотеку Steamworks.")
         self.dll = c.CDLL(str(path.resolve()))
         self.active = False
@@ -133,8 +138,13 @@ class Steam:
                         invitation = peer, code.decode("ascii")
                 elif cb.kind == SESSION_REQUEST and cb.size >= c.sizeof(Identity) and self.transport:
                     peer = self.get_id(cb.data)
-                    if self.transport.allowed(peer) and self.accept(self.net, cb.data):
+                    if self.transport.allowed(peer):
+                        self.accept(self.net, cb.data)
                         self.transport.connected.add(peer)
+                elif cb.kind == SESSION_FAILED and cb.size >= c.sizeof(Identity) and self.transport:
+                    peer = self.get_id(cb.data)
+                    self.disconnect(self.net, cb.data)
+                    self.transport.connected.discard(peer)
             finally:
                 self.free_callback(self.pipe)
         return invitation
@@ -144,12 +154,19 @@ class Steam:
         self.set_id(result, peer)
         return result
 
-    def close(self):
+    def close(self, exiting=False):
         if self.active:
             if self.transport:
                 self.transport.close()
-            self.shutdown()
+                try:
+                    self.run_frame(self.pipe)
+                except OSError:
+                    pass
             self.active = False
+            # Linux steamclient.so can SIGSEGV inside SteamAPI_Shutdown during process teardown
+            # when SteamNetworkingMessages sessions were active; skip shutdown on Linux exit.
+            if not (exiting and sys.platform != "win32"):
+                self.shutdown()
 
 
 class SteamSocket:
@@ -164,6 +181,9 @@ class SteamSocket:
         self.steam, self.owner, self.host = steam, owner, host
         self.connected = set()
         steam.transport = self
+        if not host:
+            # Clear any stale P2P session left over from an earlier room attempt.
+            steam.disconnect(steam.net, steam.identity(owner))
 
     def allowed(self, peer):
         return (self.host or peer == self.owner) and self.steam.friend(peer)
@@ -175,7 +195,7 @@ class SteamSocket:
         s = self.steam
         if not self.allowed(peer):
             return
-        result = s.transmit(s.net, s.identity(peer), packet, len(packet), AUTO_RESTART, CHANNEL)
+        result = s.transmit(s.net, s.identity(peer), packet, len(packet), AUTO_RESTART | NO_NAGLE, CHANNEL)
         if result == 1:
             self.connected.add(peer)
         elif result not in (3, 11, 25):  # no connection, invalid state or queue full
